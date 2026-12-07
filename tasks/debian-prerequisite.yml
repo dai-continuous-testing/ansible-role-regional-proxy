@@ -25,6 +25,24 @@
   retries: 10
   delay: 15
 
+# Hosts set up by apt_install_sources.yml already get nginx from /etc/apt/sources.list
+# (aptmirror.ct.digital.ai/mirror/nginx.org/..., or nginx.org itself with public-sources.list).
+# Only add the public nginx.org repo when sources.list does not provide nginx, so the private
+# mirror is not bypassed and mirrored hosts don't need to reach nginx.org.
+- name: Check if nginx is already provided by /etc/apt/sources.list
+  command: grep -q 'nginx.org/packages' /etc/apt/sources.list
+  register: nginx_repo_check
+  changed_when: false
+  failed_when: false
+
+- name: Remove public nginx repo file when sources.list already provides nginx
+  file:
+    path: /etc/apt/sources.list.d/nginx.list
+    state: absent
+  become: yes
+  register: nginx_public_repo_removed
+  when: nginx_repo_check.rc == 0
+
 - name: Add Nginx APT repository
   block:
     - name: Add APT signing key
@@ -33,7 +51,7 @@
         keyring: "/etc/apt/trusted.gpg.d/nginx.gpg"
         state: present
       become: yes
-        
+
     - name: Add repo
       apt_repository:
         repo: "deb https://nginx.org/packages/ubuntu {{ ansible_distribution_release }} nginx"
@@ -44,15 +62,18 @@
       until: apt_repo_result is succeeded
       retries: 10
       delay: 15
+  when: nginx_repo_check.rc != 0
 
-    - name: "make sure nginx {{ apt_nginx_version }} is installed"
-      apt:
-        name: "nginx={{ apt_nginx_version }}-1~{{ ansible_distribution_release }}"
-        state: present
-        lock_timeout: 180
-        allow_downgrade: yes
-      become: yes
-      register: apt_nginx_result
-      until: apt_nginx_result is succeeded
-      retries: 10
-      delay: 15
+- name: "make sure nginx {{ apt_nginx_version }} is installed"
+  apt:
+    name: "nginx={{ apt_nginx_version }}-1~{{ ansible_distribution_release }}"
+    state: present
+    lock_timeout: 180
+    allow_downgrade: yes
+    # refresh the package lists if the public nginx.list was just removed
+    update_cache: "{{ nginx_public_repo_removed is changed }}"
+  become: yes
+  register: apt_nginx_result
+  until: apt_nginx_result is succeeded
+  retries: 10
+  delay: 15
