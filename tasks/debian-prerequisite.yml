@@ -1,25 +1,47 @@
 # required dependencies
+# apt's lock_timeout only covers opening the package cache, not the apt-get call itself.
+# Retry so parallel deployments on the same host (cloud-server, file-storage, app-signer,
+# regional-proxy, web-studio) wait for each other instead of failing on the dpkg lock.
 
 - name: make sure dependencies is installed
   apt:
-    name: "{{ item }}"
+    name: [rsync, unzip, psmisc]
     state: present
     lock_timeout: 180
   become: yes
-  with_items:
-    - rsync
-    - unzip
-    - psmisc
+  register: apt_deps_result
+  until: apt_deps_result is succeeded
+  retries: 10
+  delay: 15
 
 - name: Make sure AppArmor and UFW is not present
   apt:
-    name: "{{ item }}"
+    name: [apparmor, ufw]
     state: absent
     lock_timeout: 180
   become: yes
-  with_items:
-    - apparmor
-    - ufw
+  register: apt_remove_result
+  until: apt_remove_result is succeeded
+  retries: 10
+  delay: 15
+
+# Hosts set up by apt_install_sources.yml already get nginx from /etc/apt/sources.list
+# (aptmirror.ct.digital.ai/mirror/nginx.org/..., or nginx.org itself with public-sources.list).
+# Only add the public nginx.org repo when sources.list does not provide nginx, so the private
+# mirror is not bypassed and mirrored hosts don't need to reach nginx.org.
+- name: Check if nginx is already provided by /etc/apt/sources.list
+  command: grep -q 'nginx.org/packages' /etc/apt/sources.list
+  register: nginx_repo_check
+  changed_when: false
+  failed_when: false
+
+- name: Remove public nginx repo file when sources.list already provides nginx
+  file:
+    path: /etc/apt/sources.list.d/nginx.list
+    state: absent
+  become: yes
+  register: nginx_public_repo_removed
+  when: nginx_repo_check.rc == 0
 
 - name: Add Nginx APT repository
   block:
@@ -29,18 +51,29 @@
         keyring: "/etc/apt/trusted.gpg.d/nginx.gpg"
         state: present
       become: yes
-        
+
     - name: Add repo
       apt_repository:
         repo: "deb https://nginx.org/packages/ubuntu {{ ansible_distribution_release }} nginx"
         state: present
         filename: nginx
       become: yes
+      register: apt_repo_result
+      until: apt_repo_result is succeeded
+      retries: 10
+      delay: 15
+  when: nginx_repo_check.rc != 0
 
-    - name: "make sure nginx {{ apt_nginx_version }} is installed"
-      apt:
-        name: "nginx={{ apt_nginx_version }}-1~{{ ansible_distribution_release }}"
-        state: present
-        lock_timeout: 180
-        allow_downgrade: yes
-      become: yes
+- name: "make sure nginx {{ apt_nginx_version }} is installed"
+  apt:
+    name: "nginx={{ apt_nginx_version }}-1~{{ ansible_distribution_release }}"
+    state: present
+    lock_timeout: 180
+    allow_downgrade: yes
+    # refresh the package lists if the public nginx.list was just removed
+    update_cache: "{{ nginx_public_repo_removed is changed }}"
+  become: yes
+  register: apt_nginx_result
+  until: apt_nginx_result is succeeded
+  retries: 10
+  delay: 15
